@@ -50,8 +50,9 @@ import java.util.function.Consumer;
  * Encryption at rest for {@link H2PDataStore} (user decisions 2026-09-28/29; the record format is
  * zoxweb-core's {@code META-ENCRYPTED-DATA.md}). Two mechanisms, one key chain:
  * <ul>
- * <li><b>Field values</b> ({@link FilterType#ENCRYPT} / {@link FilterType#ENCRYPT_MASK} attributes,
- * and such {@link NVPair}s inside schemaless containers) are sealed by the
+ * <li><b>Field values</b> ({@link FilterType#ENCRYPT} / {@link FilterType#ENCRYPT_MASK} String
+ * attributes, {@link FilterType#ENCRYPT} {@code byte[]} attributes (2026-12-02, {@link #encryptBlob} /
+ * {@link #decryptBlob}), and such {@link NVPair}s inside schemaless containers) are sealed by the
  * {@link SecurityController} into an {@link EncryptedData} record and stored in its <b>packed
  * binary form</b> ({@link CipherCodecs#EDEncoder}) in a {@code bytea} column — the storage form the
  * record design names for a datastore column. The record's canonical text form is never used.</li>
@@ -201,10 +202,17 @@ final class H2PFieldCrypto {
         }
     }
 
-    /** UTF-8 bytes of a clear value for the {@code bytea} column of a non-encrypting store. */
+    /**
+     * Clear bytes for the {@code bytea} column of a non-encrypting store: a {@code byte[]} as-is, any
+     * other value as the UTF-8 bytes of its text; empty ⇒ null.
+     */
     static byte[] plaintextBytes(Object value) {
         if (value == null) {
             return null;
+        }
+        if (value instanceof byte[]) {
+            byte[] b = (byte[]) value;
+            return b.length == 0 ? null : b;
         }
         String s = value.toString();
         return s.isEmpty() ? null : s.getBytes(StandardCharsets.UTF_8);
@@ -293,7 +301,28 @@ final class H2PFieldCrypto {
             String s = (String) value;
             return !s.isEmpty() && fromPackedText(s) == null;
         }
+        if (value instanceof byte[]) {
+            return ((byte[]) value).length > 0;
+        }
         return true;
+    }
+
+    /**
+     * The bytes to bind for an {@code ENCRYPT} {@code byte[]} attribute of an encrypting store
+     * (2026-12-02): null / empty ⇒ null (clears); else the controller seals the bytes as they are
+     * (access check + key chain inside; {@code data_type} = {@code [B}) ⇒ the packed record. No mask:
+     * {@code ENCRYPT_MASK} is refused on a {@code byte[]} by the store's attribute gate.
+     */
+    byte[] encryptBlob(NVEntity nve, NVConfig nvc, NVBase<?> nvb) {
+        Object value = nvb != null ? nvb.getValue() : null;
+        if (!(value instanceof byte[]) || ((byte[]) value).length == 0) {
+            return null;
+        }
+        Object sealed = controller().encryptValue(ds, nve, nvc, nvb, null);
+        if (sealed instanceof EncryptedData) {
+            return pack((EncryptedData) sealed);
+        }
+        return plaintextBytes(sealed); // the controller declined to encrypt this value
     }
 
     /**
@@ -362,6 +391,38 @@ final class H2PFieldCrypto {
             if (masked) {
                 setMasked(nvb, record.getMask());
             }
+        }
+    }
+
+    /**
+     * Restores an {@code ENCRYPT} {@code byte[]} attribute from its {@code bytea} column (2026-12-02).
+     * The column of such an attribute is always a packed record (no store writes clear bytes there:
+     * the database is never used without the master key), so bytes that are not one are never handed
+     * to the entity as content — the attribute stays null and a warning is logged once per type. A
+     * record is opened by the controller (READ access, owner's key chain; the plaintext goes back
+     * through {@code BytesValueFilter.setByteArrayToNVBase}); denied ⇒ the attribute stays null. In raw
+     * mode nothing is set (the dump moves the bytes itself).
+     */
+    void decryptBlob(NVEntity nve, NVConfig nvc, byte[] col) {
+        if (col == null || isRaw()) {
+            return;
+        }
+        NVBase<?> nvb = nve.lookup(nvc.getName());
+        if (nvb == null) {
+            return;
+        }
+        if (!isPackedRecord(col)) {
+            warnNotRecord(nve, nvc.getName());
+            return;
+        }
+        if (!active()) {
+            warnInactive(nve, nvc.getName());
+            return;
+        }
+        try {
+            controller().decryptValue(ds, nve, nvb, unpack(col), null);
+        } catch (AccessSecurityException denied) {
+            // no mask for binary content: the attribute stays null
         }
     }
 
@@ -556,6 +617,15 @@ final class H2PFieldCrypto {
         if (warnedTypes.add(type)) {
             H2PDataStore.log.getLogger().warning("encrypted attribute " + type + "." + attribute
                     + " read without a SecurityController + KeyMaker: values left null (configure both to decrypt)");
+        }
+    }
+
+    /** Once per type: an ENCRYPT byte[] column whose bytes are not a packed record (never handed to the entity). */
+    private void warnNotRecord(NVEntity nve, String attribute) {
+        String type = nve.getNVConfig().getName() + "#" + attribute;
+        if (warnedTypes.add(type)) {
+            H2PDataStore.log.getLogger().warning("encrypted byte[] attribute " + nve.getNVConfig().getName() + "." + attribute
+                    + " holds bytes that are not a packed record: value left null");
         }
     }
 }

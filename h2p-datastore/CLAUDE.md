@@ -431,12 +431,27 @@ fits (a pair inside the JSON column, the dump) the carrier is base64url of the p
 
 | | Fields (`FilterType.ENCRYPT` / `ENCRYPT_MASK` attributes) | Files (`sys_file_version`) |
 |---|---|---|
-| Declaration | `AttrInfo.encrypted/masked` from the attribute's filter (`ChainedFilter.isFilterSupported`); must be a **String SCALAR, not `*guid`** (else `IllegalArgumentException` at first touch); column type `bytea`. Also ENCRYPT* `NVPair`s inside schemaless containers. | every file when active; column `enc SMALLINT` (0 plaintext, 1 VX), added with `ALTER TABLE … ADD COLUMN IF NOT EXISTS` on pre-existing tables |
+| Declaration | `AttrInfo.encrypted/masked` from the attribute's filter (`ChainedFilter.isFilterSupported`); must be a **String SCALAR or a `byte[]` (ENCRYPT only for `byte[]`, since 2026-12-02), not `*guid`** (else `IllegalArgumentException` at first touch); column type `bytea`. Also ENCRYPT* `NVPair`s inside schemaless containers. | every file when active; column `enc SMALLINT` (0 plaintext, 1 VX), added with `ALTER TABLE … ADD COLUMN IF NOT EXISTS` on pre-existing tables |
 | Write | `bindColumn`: null/`""` ⇒ NULL; encrypting store: masked value equal to the stored record's mask ⇒ the stored bytes kept (`WriteCtx.storedRecords`, preloaded by `prepareCrypto` on update/patch), else `sc.encryptValue(...)` ⇒ `EDEncoder` bytes; non-encrypting store ⇒ UTF-8 bytes of the clear text. Schemaless: a JSON copy is sealed (`encodeSchemaless`), pairs carry `packedText` under the bare marker; the caller's object keeps its plaintext. | `createFile`/`updateFile`: `associate` → UPDATE access when the file exists → `insert(info)` → entity key → `AESCrypt.encryptBuffer(entityKey, plain)` (VX container, HKDF, 64 KiB segments) → version row with `enc=1`, `length` = **plaintext** length |
 | Read | `buildEntity` first decides whether the row may be read at all (see "Access control" — a denied row is not returned), then defers encrypted scalars/containers until `guid`+`subject_guid` are set, then `decryptScalar`/`decryptSchemaless`: not a packed record ⇒ UTF-8 clear text set as-is; record + inactive store ⇒ attribute left **null** (one WARN per type); record + active ⇒ `EDDecoder` → `sc.decryptValue(ds, nve, nvb, record, null)`; a denied *decrypt* ⇒ ENCRYPT null, ENCRYPT_MASK shows the record's mask (pair filter swapped to the bare marker per instance) — unreachable for a subject without `read`, which no longer gets the row. | `writeVersionTo`: `enc=0` copied as-is (legacy); `enc=1` ⇒ READ access (owner resolved from `file_info.subject_guid` when the map is a shell) — **denied ⇒ nothing written, `readFile` returns `null`**; allowed ⇒ `AESCrypt.decrypt` segment by segment; tag failure ⇒ `APIException("… tampered with or key mismatch")` |
 | Delete | key rows go with the entity (above) | `deleteFile` needs DELETE access; FK cascade + key row removal |
 | Query | `H2PQueryFormatter.bindWhere(..., encryptionActive, ...)` **rejects value-bound criteria** on ENCRYPT* attributes when active (`IllegalArgumentException`); `IS [NOT] NULL` allowed. (There is no non-encrypting store any more since 2026-10-02, and shiro-ds's lookup of an API key by its secret was removed 2026-10-03: nothing queries an ENCRYPT* attribute by value.) | `fileVersions` adds `encrypted` |
 | Dump/restore | dumps run in **raw mode** (`H2PFieldCrypto.setRaw`): encrypted attributes are left out of the entity JSON and their stored bytes ride **beside the entity line** as base64 in the envelope's `enc` map (`readEncryptedColumns`); restore inserts the entity then writes those bytes straight into the columns (`writeEncryptedColumns`) — nothing ever passes through the entity's filters or the JSON codec, core stays untouched. Readable again **only under the same master key** with the `encapsulated_key` rows restored (ordinary entity rows; dump them). | `file_version` records carry `enc` (absent ⇒ 0); bytes verbatim in JSONL and zip |
+
+**Encrypted `byte[]` (built 2026-12-02, user dictation).** An `NVBlob` attribute with `FilterType.ENCRYPT` is a
+`bytea` column holding the packed record, exactly like a String ENCRYPT attribute: `bindColumn` (`case BLOB`) seals
+through `H2PFieldCrypto.encryptBlob` (the controller gets the bytes as they are, `data_type` = `[B`), `buildEntity`
+defers the attribute and opens it with `decryptBlob` (controller `decryptValue` → `BytesValueFilter.setByteArrayToNVBase`).
+Rules: **ENCRYPT_MASK on a `byte[]` is refused** by the gate (a mask is a fragment of the clear *text*); the column of
+an encrypted blob is **always a packed record** (no store writes clear bytes since the master-key rule of 2026-10-02 and
+the type could not exist before), so bytes that are not one are left null with one warning per type, never handed to the
+entity; an **empty array ⇒ NULL** column and null on read; a full `update` re-seals (fresh IV) like every ENCRYPT value, a
+`patch` that does not name the attribute leaves the column untouched; dump/restore move the bytes beside the entity line
+as for text. `byte[]` values inside a schemaless map are not sealed (`walkPairs` visits `NVPair` only). **Core
+limitation (user's call):** `NVEntity.setValue(nvc, bytes)` fails with `ClassCastException` because `FilterType` is a
+`ValueFilter<String, String>` and `ENCRYPT.validate` casts to `String`; the entity must be populated through the
+`NVBlob` itself (`((NVBlob) lookup(nvc)).setValue(bytes)`) until core changes — the datastore never uses that path.
+Tests: `H2PFieldCryptoTest.encryptedBlob_*` (4) with the test-local types `SecureBlob` / `MaskedBlob`.
 
 Migration: a pre-existing `varchar` column for an ENCRYPT attribute trips the schema type gate
 (`SCHEMA TYPE MISMATCH`) — the sanctioned path (dump with the old classes, restore into the new
@@ -970,3 +985,18 @@ MERGE back into the live store (one child row, column unchanged). 2/2 on in-memo
 `h2persist` file and on lax-2 testdb (jsonb); `H2PPostgresDataStoreTest` 10/10 and `H2PFieldCryptoTest`
 12/12 on testdb. Rows created by the suite are deleted at the end; row check after the run: 0 `codec-live-%`
 rows on both targets.
+
+## Session log — 2026-12-02 (ENCRYPT on `byte[]` attributes, user dictation)
+
+The user raised it: a `byte[]` attribute with the ENCRYPT filter was not supported. Analysis (reported before any
+change): `H2PUtil.classify` makes it `BLOB`, and the `attrInfos` gate refused every encrypted attribute that was not a
+String `SCALAR` — a leftover of the canonical-text storage form replaced on 2026-09-29; the column (`bytea`) already
+fitted, the Shiro controller already sealed and opened bytes. Built per the approved plan: the gate allows ENCRYPT on a
+`BLOB` and refuses ENCRYPT_MASK on it with its own message; `bindColumn`/`buildEntity` route an encrypted blob through
+the new `H2PFieldCrypto.encryptBlob` / `decryptBlob` (deferred until guid + owner are set, like scalars);
+`needsSealing` / `plaintextBytes` are byte-aware (empty ⇒ null). Test stub `TestSecurityController` writes plaintext
+back with `BytesValueFilter.setByteArrayToNVBase` and sets `data_type` from the value's class. Found while testing, not
+fixed (core): `NVEntity.setValue` applies `FilterType.ENCRYPT.validate`, which casts to `String` — the test type sets
+its `NVBlob` directly. In-memory H2: `H2PFieldCryptoTest` 16/16 (4 new), `H2PDataStoreTest` 26, `H2PRegressionTest`
+26, `H2PDumpRestoreTest` 12, `H2PSecureFileTest` 8, `H2PAccessControlTest` 10. Runner cp files repointed to
+zoxweb-core 2.4.1 and Bouncy Castle 1.87 (the user's bump removed 2.4.0 / 1.85 from `.m2`). The user then made core's `NVEntity.setValue` skip `validate` for a bare `FilterType.ENCRYPT` (2.4.1 jar 08:36; the markers are read outside the entity, the validate was a no-op), the test setter went back to `setValue`, all six suites green against that jar. Run on lax-2 testdb on the user's word: `H2PFieldCryptoTest` 16/16 (table `secure_blob` created there; the two blob tests that left rows now delete them in the system context, the two rows of the first run were removed, row check 0 `secure_blob` rows and 0 of their key rows).

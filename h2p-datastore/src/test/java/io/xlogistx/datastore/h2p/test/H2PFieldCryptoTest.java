@@ -15,14 +15,20 @@ import org.zoxweb.shared.data.CreditCardInfo;
 import org.zoxweb.shared.data.DetailedCreditCardInfo;
 import org.zoxweb.shared.data.PropertyImpl;
 import org.zoxweb.shared.data.SecureDocument;
+import org.zoxweb.shared.data.SetNameDescriptionImpl;
 import org.zoxweb.shared.db.QueryMatch;
 import org.zoxweb.shared.filters.FilterType;
 import org.zoxweb.shared.security.AccessSecurityException;
 import org.zoxweb.shared.util.Const.RelationalOperator;
+import org.zoxweb.shared.util.NVBlob;
+import org.zoxweb.shared.util.NVConfig;
 import org.zoxweb.shared.util.NVConfigEntity;
+import org.zoxweb.shared.util.NVConfigEntityPortable;
+import org.zoxweb.shared.util.NVConfigManager;
 import org.zoxweb.shared.util.NVEntity;
 import org.zoxweb.shared.util.NVGenericMap;
 import org.zoxweb.shared.util.NVPair;
+import org.zoxweb.shared.util.SUS;
 import org.zoxweb.shared.util.SharedBase64;
 import org.zoxweb.shared.util.SharedBase64.Base64Type;
 
@@ -31,7 +37,9 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -400,5 +408,197 @@ public class H2PFieldCryptoTest {
         TestSecurityController.currentSubject = owner;
         assertEquals(CARD, cardById(target, c.getGUID()).getCardNumber());
         assertArrayEquals(rawCard(ds, c.getGUID()), rawCard(target, c.getGUID()), "restore writes the bytes verbatim");
+    }
+
+    // ------------------------------------------------------------------ ENCRYPT on a byte[] attribute (2026-12-02)
+
+    /** A test type with an {@code ENCRYPT} {@code byte[]} attribute: a {@code bytea} column holding the packed record. */
+    public static class SecureBlob extends SetNameDescriptionImpl {
+        public static final NVConfig NVC_PAYLOAD = NVConfigManager.createNVConfig(
+                "payload", "Binary content, encrypted at rest", "Payload", false, true, false, false, byte[].class, FilterType.ENCRYPT);
+        public static final NVConfigEntity NVC_SECURE_BLOB = new NVConfigEntityPortable(
+                "secure_blob", null, "SecureBlob", true, false, false, false, SecureBlob.class,
+                SUS.toNVConfigList(NVC_PAYLOAD), null, false, SetNameDescriptionImpl.NVC_NAME_DESCRIPTION_IMPL);
+
+        public SecureBlob() {
+            super(NVC_SECURE_BLOB);
+        }
+
+        public byte[] getPayload() {
+            return lookupValue(NVC_PAYLOAD);
+        }
+
+        /**
+         * Through {@code NVEntity.setValue}: since core 2.4.1 (user, 2026-12-02) a bare {@code FilterType.ENCRYPT}
+         * attribute skips the filter's {@code validate}, so a {@code byte[]} no longer hits the
+         * {@code ValueFilter<String, String>} cast.
+         */
+        public void setPayload(byte[] payload) {
+            setValue(NVC_PAYLOAD, payload);
+        }
+    }
+
+    /** {@code ENCRYPT_MASK} on a {@code byte[]}: refused by the attribute gate (a mask is a text fragment). */
+    public static class MaskedBlob extends SetNameDescriptionImpl {
+        public static final NVConfig NVC_PAYLOAD = NVConfigManager.createNVConfig(
+                "payload", "Masked binary content", "Payload", false, true, false, false, byte[].class, FilterType.ENCRYPT_MASK);
+        public static final NVConfigEntity NVC_MASKED_BLOB = new NVConfigEntityPortable(
+                "masked_blob", null, "MaskedBlob", true, false, false, false, MaskedBlob.class,
+                SUS.toNVConfigList(NVC_PAYLOAD), null, false, SetNameDescriptionImpl.NVC_NAME_DESCRIPTION_IMPL);
+
+        public MaskedBlob() {
+            super(NVC_MASKED_BLOB);
+        }
+    }
+
+    /** Binary-clean payload: starts with the record's version byte, holds zeros and every byte value. */
+    private static byte[] payload(int size, long seed) {
+        byte[] b = new byte[size];
+        new Random(seed).nextBytes(b);
+        b[0] = (byte) EncryptedData.VERSION;
+        b[1] = 0;
+        b[2] = (byte) 0xFF;
+        return b;
+    }
+
+    private static byte[] rawPayload(H2PDataStore store, String guid) throws Exception {
+        Object v = CryptoTestSupport.rawColumn(store, SecureBlob.NVC_SECURE_BLOB.getName(), "payload", guid);
+        assertTrue(v == null || v instanceof byte[], "bytea column, got " + (v != null ? v.getClass() : null));
+        return (byte[]) v;
+    }
+
+    private static SecureBlob blobById(H2PDataStore store, String guid) { return H2PFieldCryptoTest.<SecureBlob>byId(store, SecureBlob.NVC_SECURE_BLOB, guid); }
+
+    @Test
+    public void encryptedBlob_roundTrip_update_patch_empty_delete() throws Exception {
+        login(ds);
+        byte[] clear = payload(100 * 1024, 1);
+        SecureBlob blob = new SecureBlob();
+        blob.setName("blob");
+        blob.setPayload(clear);
+        blob = ds.insert(blob);
+        assertSame(clear, blob.getPayload(), "the caller's object keeps its clear bytes");
+
+        byte[] stored = rawPayload(ds, blob.getGUID());
+        assertNotNull(stored);
+        assertFalse(Arrays.equals(clear, stored), "sealed in the column");
+        EncryptedData record = CipherCodecs.EDDecoder.decode(stored);
+        assertEquals("A256GCM", record.getAlgorithm());
+        assertEquals(byte[].class.getName(), record.getDataType(), "data_type names the binary type");
+        assertNull(record.getMask(), "no mask on binary content");
+        assertEquals(1, CryptoTestSupport.countKeyRows(ds, blob.getGUID()), "exactly one entity key row");
+
+        assertArrayEquals(clear, blobById(ds, blob.getGUID()).getPayload(), "the owner reads the bytes back, binary-clean");
+
+        // full update re-seals (fresh IV: the column changes), still one key
+        byte[] clear2 = payload(64 * 1024, 2);
+        SecureBlob edit = blobById(ds, blob.getGUID());
+        edit.setPayload(clear2);
+        ds.update(edit);
+        byte[] stored2 = rawPayload(ds, blob.getGUID());
+        assertFalse(Arrays.equals(stored, stored2), "re-sealed on update");
+        assertArrayEquals(clear2, blobById(ds, blob.getGUID()).getPayload());
+        assertEquals(1, CryptoTestSupport.countKeyRows(ds, blob.getGUID()), "still one key row");
+
+        // a patch that does not name the blob leaves the column byte-for-byte
+        SecureBlob renamed = blobById(ds, blob.getGUID());
+        renamed.setName("blob renamed");
+        ds.patch(renamed, true, false, false, true, "name");
+        assertArrayEquals(stored2, rawPayload(ds, blob.getGUID()), "column untouched by a patch of other fields");
+        assertEquals("blob renamed", blobById(ds, blob.getGUID()).getName());
+
+        // a patch that names the blob writes it
+        byte[] clear3 = payload(1024, 3);
+        SecureBlob patched = blobById(ds, blob.getGUID());
+        patched.setPayload(clear3);
+        ds.patch(patched, true, false, false, true, "payload");
+        assertFalse(Arrays.equals(stored2, rawPayload(ds, blob.getGUID())));
+        assertArrayEquals(clear3, blobById(ds, blob.getGUID()).getPayload());
+
+        // empty array clears the column; the read value is null
+        SecureBlob emptied = blobById(ds, blob.getGUID());
+        emptied.setPayload(new byte[0]);
+        ds.update(emptied);
+        assertNull(rawPayload(ds, blob.getGUID()), "empty ⇒ NULL column");
+        assertNull(blobById(ds, blob.getGUID()).getPayload());
+
+        // the key row goes with the entity
+        assertTrue(ds.delete(emptied, false));
+        assertEquals(0, CryptoTestSupport.countKeyRows(ds, blob.getGUID()));
+    }
+
+    @Test
+    public void encryptedBlob_nonOwner_rowAbsent_readGrantOpensBytes() throws Exception {
+        login(ds);
+        byte[] clear = payload(4096, 4);
+        SecureBlob blob = new SecureBlob();
+        blob.setName("shared blob");
+        blob.setPayload(clear);
+        blob = ds.insert(blob);
+        final String guid = blob.getGUID();
+
+        String stranger = login(ds);
+        assertTrue(ds.searchByID(SecureBlob.NVC_SECURE_BLOB, guid).isEmpty(), "no read permission: the row is not returned");
+        TestSecurityController.grant(guid, stranger, "read");
+        assertArrayEquals(clear, blobById(ds, guid).getPayload(), "a read share opens the bytes through the owner's chain");
+
+        TestSecurityController.currentSubject = null;
+        assertTrue(ds.searchByID(SecureBlob.NVC_SECURE_BLOB, guid).isEmpty(), "nobody bound sees nothing");
+
+        TestSecurityController.systemRun(() -> ds.delete(SecureBlob.NVC_SECURE_BLOB, new QueryMatch<>(RelationalOperator.EQUAL, guid, "guid"))); // leave nothing on a shared database
+        assertEquals(0, CryptoTestSupport.countKeyRows(ds, guid));
+    }
+
+    @Test
+    public void encryptedBlob_dumpCarriesBytesBesideEntity_restoreReadable() throws Exception {
+        String owner = login(ds);
+        byte[] clear = payload(8192, 5);
+        SecureBlob blob = new SecureBlob();
+        blob.setName("dumped blob");
+        blob.setPayload(clear);
+        blob = ds.insert(blob);
+        final String guid = blob.getGUID();
+
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        TestSecurityController.system(() -> ds.dump(bos, false, SecureBlob.NVC_SECURE_BLOB, EncapsulatedKey.NVCE_ENCAPSULATED_KEY));
+        String dump = bos.toString(StandardCharsets.UTF_8);
+        assertFalse(dump.contains(SharedBase64.encodeAsString(Base64Type.DEFAULT, clear)), "dump never carries the clear bytes");
+        assertTrue(dump.contains("\"enc\":{\"payload\":\""), "the column bytes ride beside the entity line");
+        // the entity JSON of the line carries no content for the blob (raw mode leaves it null; the
+        // serializer may still print the key, as "payload:bytes", with a null/empty value)
+        String entityLine = null;
+        for (String line : dump.split("\n")) {
+            if (line.contains(guid) && line.contains("\"k\":\"entity\"")) { entityLine = line; break; }
+        }
+        assertNotNull(entityLine, "entity line in the dump");
+        com.google.gson.JsonObject v = com.google.gson.JsonParser.parseString(entityLine).getAsJsonObject().getAsJsonObject("v");
+        for (String key : v.keySet()) {
+            if (key.startsWith("payload")) {
+                com.google.gson.JsonElement e = v.get(key);
+                assertTrue(e.isJsonNull() || (e.isJsonPrimitive() && e.getAsString().isEmpty()),
+                        "no blob content in the entity JSON: " + key + "=" + e);
+            }
+        }
+
+        H2PDataStore target = CryptoTestSupport.newStore("h2p_field_crypto_blob_restore_" + UUID.randomUUID().toString().replace("-", ""), true, true);
+        try {
+            TestSecurityController.system(() -> target.restore(new ByteArrayInputStream(bos.toByteArray()), RestoreMode.MERGE));
+            assertArrayEquals(rawPayload(ds, guid), rawPayload(target, guid), "restore writes the bytes verbatim");
+            TestSecurityController.currentSubject = owner;
+            assertArrayEquals(clear, blobById(target, guid).getPayload(), "same master key + key rows: the owner reads the bytes");
+        } finally {
+            target.close();
+            TestSecurityController.systemRun(() -> ds.delete(SecureBlob.NVC_SECURE_BLOB, new QueryMatch<>(RelationalOperator.EQUAL, guid, "guid"))); // leave nothing on a shared database
+        }
+        assertEquals(0, CryptoTestSupport.countKeyRows(ds, guid));
+    }
+
+    @Test
+    public void encryptMaskOnBlob_refusedByTheGate() {
+        login(ds);
+        MaskedBlob m = new MaskedBlob();
+        m.setName("masked");
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> ds.insert(m));
+        assertTrue(e.getMessage().contains("ENCRYPT_MASK") && e.getMessage().contains("byte[]"), e.getMessage());
     }
 }

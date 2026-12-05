@@ -216,7 +216,7 @@ public class TestSecurityController implements SecurityController {
         byte[] key = system(() -> KeyMakerProvider.SINGLETON.getKey(dataStore, msKey, owner, container.getGUID()));
         try {
             EncryptedData record = new EncryptedData();
-            record.setDataType(String.class.getName());
+            record.setDataType(nvb.getValue().getClass().getName()); // java.lang.String, or [B for a byte[]
             if (mask) {
                 String clear = String.valueOf(nvb.getValue());
                 record.setMask(clear.length() >= 8 ? "****" + clear.substring(clear.length() - 4) : "****");
@@ -251,10 +251,9 @@ public class TestSecurityController implements SecurityController {
     public Object decryptValue(APIDataStore<?, ?> dataStore, NVEntity container, NVBase<?> nvb, Object value, byte[] msKey) {
         if (!(value instanceof EncryptedData)) return value;
         byte[] plain = open(dataStore, container, (EncryptedData) value, msKey, null);
-        String s = new String(plain, StandardCharsets.UTF_8);
-        if (nvb instanceof NVPair) ((NVPair) nvb).setValue(s);
-        else ((NVBase<Object>) nvb).setValue(s);
-        return s;
+        // like the Shiro controller: a String for an NVPair, the bytes for an NVBlob
+        BytesValueFilter.setByteArrayToNVBase(nvb, plain);
+        return nvb.getValue();
     }
 
     @Override

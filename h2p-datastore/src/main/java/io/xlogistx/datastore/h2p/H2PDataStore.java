@@ -703,14 +703,24 @@ public class H2PDataStore extends APIServiceProviderBase<Connection, Connection>
                 AttrInfo ai = new AttrInfo(nvc);
                 if (ai.kind != H2PUtil.AttrKind.PK && ai.kind != H2PUtil.AttrKind.EXCLUDED) {
                     H2PUtil.checkNameForSQL("attribute", ai.name);
-                    if (ai.encrypted && (ai.kind != H2PUtil.AttrKind.SCALAR
-                            || nvc.getMetaType() != String.class || H2PUtil.isUUIDField(nvc))) {
-                        // An encrypted attribute is stored as the record's canonical text in its own
-                        // varchar column: only a String scalar can carry it, and a *guid column is a
-                        // native uuid that could never hold ciphertext.
-                        throw new IllegalArgumentException("ENCRYPT/ENCRYPT_MASK attribute must be a String scalar (not a *guid): "
-                                + nvce.getName() + "." + ai.name + " is " + ai.kind + " of " + nvc.getMetaType()
-                                + ". FIX YOUR CODE: declare it as String or drop the filter.");
+                    if (ai.encrypted) {
+                        // An encrypted attribute is a bytea column holding the packed record (H2PFieldCrypto):
+                        // a String scalar or a byte[] can carry it. A *guid column is a native uuid that could
+                        // never hold ciphertext; a reference, collection or schemaless container is not a value.
+                        // ENCRYPT_MASK is text-only: the mask is a fragment of the clear text, meaningless for
+                        // binary content (2026-12-02).
+                        if (ai.kind == H2PUtil.AttrKind.BLOB) {
+                            if (ai.masked) {
+                                throw new IllegalArgumentException("ENCRYPT_MASK is not supported on a byte[] attribute: "
+                                        + nvce.getName() + "." + ai.name
+                                        + ". A mask is a fragment of the clear text. FIX YOUR CODE: use ENCRYPT for binary content.");
+                            }
+                        } else if (ai.kind != H2PUtil.AttrKind.SCALAR
+                                || nvc.getMetaType() != String.class || H2PUtil.isUUIDField(nvc)) {
+                            throw new IllegalArgumentException("ENCRYPT/ENCRYPT_MASK attribute must be a String scalar or a byte[] (not a *guid): "
+                                    + nvce.getName() + "." + ai.name + " is " + ai.kind + " of " + nvc.getMetaType()
+                                    + ". FIX YOUR CODE: declare it as String or byte[] or drop the filter.");
+                        }
                     }
                     list.add(ai);
                 }
@@ -1723,10 +1733,15 @@ public class H2PDataStore extends APIServiceProviderBase<Connection, Connection>
                     bindScalar(ps, idx, ai.nvc, value);
                 }
                 break;
-            case BLOB:
-                if (value == null) ps.setObject(idx, null);
-                else ps.setBytes(idx, (byte[]) value);
+            case BLOB: {
+                // an ENCRYPT byte[] is sealed like a scalar, bytes in, packed record out (2026-12-02)
+                byte[] bytes = ai.encrypted
+                        ? (crypto.active() ? crypto.encryptBlob(nve, ai.nvc, nvb) : H2PFieldCrypto.plaintextBytes(value))
+                        : (byte[]) value;
+                if (bytes == null) ps.setObject(idx, null);
+                else ps.setBytes(idx, bytes);
                 break;
+            }
             case ENTITY_REF: {
                 NVEntity child = (NVEntity) value;
                 if (child == null || SUS.isEmpty(child.getGUID())) {
@@ -1937,6 +1952,14 @@ public class H2PDataStore extends APIServiceProviderBase<Connection, Connection>
                     break;
                 case BLOB: {
                     Object b = row.get(col);
+                    if (ai.encrypted) {
+                        // a packed record: opened after guid + subject_guid are set, like an encrypted scalar
+                        if (b != null) {
+                            if (deferredCrypto == null) deferredCrypto = new ArrayList<>();
+                            deferredCrypto.add(ai);
+                        }
+                        break;
+                    }
                     if (b instanceof byte[]) ((NVBlob) nve.lookup(ai.name)).setValue((byte[]) b);
                     break;
                 }
@@ -1974,6 +1997,9 @@ public class H2PDataStore extends APIServiceProviderBase<Connection, Connection>
                 if (ai.kind == H2PUtil.AttrKind.SCALAR) {
                     Object v = row.get(ai.lowerName);
                     crypto.decryptScalar(nve, ai.nvc, ai.masked, v instanceof byte[] ? (byte[]) v : null);
+                } else if (ai.kind == H2PUtil.AttrKind.BLOB) {
+                    Object v = row.get(ai.lowerName);
+                    crypto.decryptBlob(nve, ai.nvc, v instanceof byte[] ? (byte[]) v : null);
                 } else {
                     crypto.decryptSchemaless(nve, nve.lookup(ai.name));
                 }

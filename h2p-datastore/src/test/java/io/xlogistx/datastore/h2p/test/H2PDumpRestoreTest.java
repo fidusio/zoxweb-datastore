@@ -488,4 +488,114 @@ public class H2PDumpRestoreTest {
             target.close();
         }
     }
+
+    // ---------- FileInfo as a plain entity (2026-12-02: the user saw an exception exporting a FileInfo) ----------
+
+    private static FileInfo newFileInfo(String name) {
+        FileInfo fid = new FileInfo();
+        fid.setFullPathName(name);
+        fid.setFileType(FileInfo.FileType.FILE);
+        fid.setContentType("application/octet-stream");
+        fid.setLength(12345L);
+        fid.setResourceID("res-" + name);
+        fid.setResourceLocation("file:///tmp/" + name);
+        fid.setCreationTime(System.currentTimeMillis());
+        fid.setDescription("desc of " + name);
+        fid.setStatus(org.zoxweb.shared.data.DataConst.DocumentStatus.AVAILABLE);
+        fid.setLink(true);
+        fid.setHashSHA256("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        fid.setAPIConfigInfoReferenceID("api-" + name);
+        // no properties: FileInfo's meta chain (document_info -> time_stamp_impl) has no "properties" attribute
+        return fid;
+    }
+
+    @Test
+    public void testFileInfoEntityDumpToJSONAndRoundTrip() throws IOException {
+        H2PDataStore source = newStore(db("fi_src"));
+        H2PDataStore target = newStore(db("fi_dst"));
+        try {
+            FileInfo fid = newFileInfo("fi_plain_" + UUID.randomUUID());
+            source.insert(fid);
+
+            // export as a JSON array
+            String json = source.dumpToJSON(FileInfo.NVC_FILE_INFO);
+            List<NVEntity> parsed = GSONUtil.fromJSONArray(json, null);
+            assertEquals(1, parsed.size());
+            assertTrue(parsed.get(0) instanceof FileInfo, "class_type must reconstruct FileInfo");
+            assertEquals(fid.getGUID(), parsed.get(0).getGUID());
+
+            // export as JSONL and restore into a fresh store
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            assertEquals(1, source.dump(FileInfo.NVC_FILE_INFO, bos));
+            NVGenericMap stats = target.restore(new ByteArrayInputStream(bos.toByteArray()), RestoreMode.MERGE);
+            assertEquals(Long.valueOf(1), stats.getValue("entities"));
+            FileInfo back = (FileInfo) target.searchByID(FileInfo.class.getName(), fid.getGUID()).get(0);
+            assertEquals(fid.getFullPathName(), back.getFullPathName());
+            assertEquals(12345L, back.getLength());
+            assertEquals("application/octet-stream", back.getContentType());
+            assertSameJSON((NVEntity) source.searchByID(FileInfo.class.getName(), fid.getGUID()).get(0), back);
+        } finally {
+            source.close();
+            target.close();
+        }
+    }
+
+    @Test
+    public void testFileInfoWithRemoteFileInfoDumpAndRestore() throws IOException {
+        H2PDataStore source = newStore(db("fi_remote_src"));
+        H2PDataStore target = newStore(db("fi_remote_dst"));
+        try {
+            FileInfo remote = newFileInfo("fi_remote_" + UUID.randomUUID());
+            FileInfo local = newFileInfo("fi_local_" + UUID.randomUUID());
+            local.setRemoteFileInfo(remote); // self-typed entity reference, acyclic
+            source.insert(local);
+
+            String json = source.dumpToJSON(FileInfo.NVC_FILE_INFO);
+            List<NVEntity> parsed = GSONUtil.fromJSONArray(json, null);
+            assertEquals(2, parsed.size(), "the referenced FileInfo is a row of the same type");
+
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            NVGenericMap dumpStats = source.dump(bos, FileInfo.NVC_FILE_INFO);
+            assertEquals(Long.valueOf(0), dumpStats.getValue("cycles_skipped"));
+            NVGenericMap stats = target.restore(new ByteArrayInputStream(bos.toByteArray()), RestoreMode.MERGE);
+            assertEquals(Long.valueOf(2), stats.getValue("entities"));
+            FileInfo back = (FileInfo) target.searchByID(FileInfo.class.getName(), local.getGUID()).get(0);
+            assertNotNull(back.getRemoteFileInfo(), "remote_file_info must survive the round trip");
+            assertEquals(remote.getGUID(), back.getRemoteFileInfo().getGUID());
+            assertEquals(remote.getFullPathName(), back.getRemoteFileInfo().getFullPathName());
+        } finally {
+            source.close();
+            target.close();
+        }
+    }
+
+    @Test
+    public void testFileInfoWithContentPerTypeDumpAndRestore() throws IOException {
+        H2PDataStore source = newStore(db("fi_content_src"));
+        H2PDataStore target = newStore(db("fi_content_dst"));
+        try {
+            byte[] content = "per-type file content".getBytes(StandardCharsets.UTF_8);
+            FileInfo fid = newFileInfo("fi_content_" + UUID.randomUUID());
+            TestSecurityController.currentSubject = CryptoTestSupport.newSubjectWithKey(source);
+            source.createFile(null, fid, new ByteArrayInputStream(content), true);
+            TestSecurityController.currentSubject = null;
+
+            // JSON array export of the metadata type alone
+            List<NVEntity> parsed = GSONUtil.fromJSONArray(source.dumpToJSON(FileInfo.NVC_FILE_INFO), null);
+            assertEquals(1, parsed.size());
+
+            // per-type dump with the content, plus the key rows the content is sealed under
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            NVGenericMap dumpStats = source.dump(bos, true, FileInfo.NVC_FILE_INFO,
+                    org.zoxweb.shared.crypto.EncapsulatedKey.NVCE_ENCAPSULATED_KEY);
+            assertEquals(Long.valueOf(1), dumpStats.getValue("file_versions"));
+            target.restore(new ByteArrayInputStream(bos.toByteArray()), RestoreMode.MERGE);
+            ByteArrayOutputStream read = new ByteArrayOutputStream();
+            target.readFile(fid, read, true);
+            assertArrayEquals(content, read.toByteArray());
+        } finally {
+            source.close();
+            target.close();
+        }
+    }
 }
