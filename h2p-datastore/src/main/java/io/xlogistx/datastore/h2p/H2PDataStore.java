@@ -310,7 +310,7 @@ public class H2PDataStore extends APIServiceProviderBase<Connection, Connection>
                     if (driver != null && !driver.isEmpty()) {
                         cfg.setDriverClassName(driver);
                     }
-                    cfg.setMaximumPoolSize(intParam(H2PParam.POOL_MAX_SIZE, 10));
+                    cfg.setMaximumPoolSize(intParam(H2PParam.POOL_MAX_SIZE, 20));
                     cfg.setMinimumIdle(intParam(H2PParam.POOL_MIN_IDLE, 2));
                     cfg.setPoolName("h2p-" + (name != null ? name : currentDSType));
                     p = new HikariDataSource(cfg);

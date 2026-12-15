@@ -69,7 +69,7 @@ public class H2PDSCreator
         IF_EXISTS("ifexists", null),          // ;IFEXISTS=TRUE — fail if the DB does not already exist
         AUTO_SERVER("auto_server", null),    // ;AUTO_SERVER=TRUE — automatic mixed mode
         OPTIONS("options", null),            // any additional raw ;KEY=VALUE settings
-        POOL_MAX_SIZE("pool_max_size", "10"),// HikariCP max pool size
+        POOL_MAX_SIZE("pool_max_size", "20"),// HikariCP max pool size
         POOL_MIN_IDLE("pool_min_idle", "2"), // HikariCP min idle connections
         // Safety valve: when set (> 0), open-ended search SELECTs (search/userSearch predicate
         // scans) are capped with LIMIT n — an explicit opt-in guard against unbounded search
